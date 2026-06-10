@@ -50,64 +50,178 @@ const EMPTY_FILTERS: SelectedFilters = {
   BASE_GOI_POP_GROUP: [],
 };
 
+const RESULT_LIMIT = 500;
+const FILTER_PAGE_SIZE = 1000;
+const FILTER_CACHE_KEY = "market_filter_cache_v3";
+
+type FilterCache = Record<FilterKey, string[]>;
+
+const EMPTY_FILTER_CACHE: FilterCache = {
+  STATE: [],
+  DISTRICT_NAME: [],
+  SUB_DISTRICT: [],
+  BASE_GOI_MARKET_NAME: [],
+  BASE_GOI_MARKET_ID: [],
+  BASE_GOI_POP_GROUP: [],
+};
+
+function safeSearchText(value: string) {
+  return value.replace(/[%_,]/g, "").trim();
+}
+
+function uniqueSorted(values: string[]) {
+  return Array.from(new Set(values.filter(Boolean))).sort((a, b) =>
+    a.localeCompare(b)
+  );
+}
+
+function applySelectedFilters(query: any, selectedFilters: SelectedFilters) {
+  FILTERS.forEach((filter) => {
+    const selected = selectedFilters[filter.id];
+    if (selected.length > 0) {
+      query = query.in(filter.id, selected);
+    }
+  });
+
+  return query;
+}
+
 export function MarketApp() {
-  const [allMarkets, setAllMarkets] = useState<Market[]>([]);
-  const [loadingData, setLoadingData] = useState(true);
+  const [markets, setMarkets] = useState<Market[]>([]);
+  const [loadingData, setLoadingData] = useState(false);
   const [loadingMarketId, setLoadingMarketId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const [selectedFilters, setSelectedFilters] =
     useState<SelectedFilters>(EMPTY_FILTERS);
 
+  const [filterCache, setFilterCache] =
+    useState<FilterCache>(EMPTY_FILTER_CACHE);
+
+  const [loadingFilters, setLoadingFilters] = useState(true);
   const [openFilter, setOpenFilter] = useState<FilterKey | null>(null);
   const [dropdownSearch, setDropdownSearch] = useState("");
   const [marketSearch, setMarketSearch] = useState("");
 
   useEffect(() => {
-    async function fetchAllMarkets() {
-      setLoadingData(true);
-      setError(null);
+    const cached = localStorage.getItem(FILTER_CACHE_KEY);
 
-      const pageSize = 1000;
+    if (cached) {
+      try {
+        setFilterCache(JSON.parse(cached));
+        setLoadingFilters(false);
+      } catch {
+        localStorage.removeItem(FILTER_CACHE_KEY);
+      }
+    }
+
+    async function loadFilterCache() {
+      setLoadingFilters(true);
+
+      const temp: Record<FilterKey, Set<string>> = {
+        STATE: new Set(),
+        DISTRICT_NAME: new Set(),
+        SUB_DISTRICT: new Set(),
+        BASE_GOI_MARKET_NAME: new Set(),
+        BASE_GOI_MARKET_ID: new Set(),
+        BASE_GOI_POP_GROUP: new Set(),
+      };
+
       let from = 0;
-      let to = pageSize - 1;
-      let allRows: any[] = [];
+      let to = FILTER_PAGE_SIZE - 1;
       let hasMore = true;
 
       while (hasMore) {
         const { data, error } = await supabase
           .from("Master Lat Long")
           .select(`
-            BASE_GOI_MARKET_ID,
-            BASE_GOI_MARKET_NAME,
             STATE,
             DISTRICT_NAME,
             SUB_DISTRICT,
-            BASE_GOI_POP_GROUP,
-            LATITUDE,
-            LONGITUDE
+            BASE_GOI_MARKET_NAME,
+            BASE_GOI_MARKET_ID,
+            BASE_GOI_POP_GROUP
           `)
-          .order("BASE_GOI_MARKET_ID", { ascending: true })
           .range(from, to);
 
         if (error) {
-          setError(error.message);
-          setAllMarkets([]);
-          setLoadingData(false);
+          console.error(error);
+          setLoadingFilters(false);
           return;
         }
 
-        allRows = [...allRows, ...(data ?? [])];
+        for (const row of data ?? []) {
+          for (const filter of FILTERS) {
+            const value = String((row as any)[filter.id] ?? "").trim();
+            if (value) temp[filter.id].add(value);
+          }
+        }
 
-        if (!data || data.length < pageSize) {
+        if (!data || data.length < FILTER_PAGE_SIZE) {
           hasMore = false;
         } else {
-          from += pageSize;
-          to += pageSize;
+          from += FILTER_PAGE_SIZE;
+          to += FILTER_PAGE_SIZE;
         }
       }
 
-      const cleaned: Market[] = allRows.map((row: any) => ({
+      const finalCache: FilterCache = {
+        STATE: uniqueSorted(Array.from(temp.STATE)),
+        DISTRICT_NAME: uniqueSorted(Array.from(temp.DISTRICT_NAME)),
+        SUB_DISTRICT: uniqueSorted(Array.from(temp.SUB_DISTRICT)),
+        BASE_GOI_MARKET_NAME: uniqueSorted(Array.from(temp.BASE_GOI_MARKET_NAME)),
+        BASE_GOI_MARKET_ID: uniqueSorted(Array.from(temp.BASE_GOI_MARKET_ID)),
+        BASE_GOI_POP_GROUP: uniqueSorted(Array.from(temp.BASE_GOI_POP_GROUP)),
+      };
+
+      setFilterCache(finalCache);
+      localStorage.setItem(FILTER_CACHE_KEY, JSON.stringify(finalCache));
+      setLoadingFilters(false);
+    }
+
+    loadFilterCache();
+  }, []);
+
+  useEffect(() => {
+    async function fetchMarkets() {
+      setLoadingData(true);
+      setError(null);
+
+      let query = supabase
+        .from("Master Lat Long")
+        .select(`
+          BASE_GOI_MARKET_ID,
+          BASE_GOI_MARKET_NAME,
+          STATE,
+          DISTRICT_NAME,
+          SUB_DISTRICT,
+          BASE_GOI_POP_GROUP,
+          LATITUDE,
+          LONGITUDE
+        `)
+        .order("BASE_GOI_MARKET_ID", { ascending: true })
+        .limit(RESULT_LIMIT);
+
+      query = applySelectedFilters(query, selectedFilters);
+
+      const search = safeSearchText(marketSearch);
+
+      if (search) {
+        query = query.or(
+          `BASE_GOI_MARKET_ID.eq.${search},BASE_GOI_MARKET_NAME.ilike.%${search}%,STATE.ilike.%${search}%,DISTRICT_NAME.ilike.%${search}%,SUB_DISTRICT.ilike.%${search}%`
+        );
+      }
+
+      const { data, error } = await query;
+
+      if (error) {
+        setError(error.message);
+        setMarkets([]);
+        setLoadingData(false);
+        return;
+      }
+
+      const cleaned: Market[] = (data ?? []).map((row: any) => ({
         BASE_GOI_MARKET_ID: String(row.BASE_GOI_MARKET_ID),
         BASE_GOI_MARKET_NAME: row.BASE_GOI_MARKET_NAME ?? null,
         STATE: row.STATE ?? null,
@@ -118,78 +232,26 @@ export function MarketApp() {
         LONGITUDE: row.LONGITUDE === null ? null : Number(row.LONGITUDE),
       }));
 
-      setAllMarkets(cleaned);
+      setMarkets(cleaned);
       setLoadingData(false);
     }
 
-    fetchAllMarkets();
-  }, []);
-
-  const filteredMarkets = useMemo(() => {
-    const q = marketSearch.trim().toLowerCase();
-
-    return allMarkets.filter((market) => {
-      const matchesFilters = FILTERS.every((filter) => {
-        const selectedValues = selectedFilters[filter.id];
-
-        if (selectedValues.length === 0) return true;
-
-        const marketValue = String(market[filter.id] ?? "");
-        return selectedValues.includes(marketValue);
-      });
-
-      const matchesSearch =
-        !q ||
-        market.BASE_GOI_MARKET_ID.toLowerCase().includes(q) ||
-        (market.BASE_GOI_MARKET_NAME ?? "").toLowerCase().includes(q) ||
-        (market.STATE ?? "").toLowerCase().includes(q) ||
-        (market.DISTRICT_NAME ?? "").toLowerCase().includes(q) ||
-        (market.SUB_DISTRICT ?? "").toLowerCase().includes(q) ||
-        (market.BASE_GOI_POP_GROUP ?? "").toLowerCase().includes(q);
-
-      return matchesFilters && matchesSearch;
-    });
-  }, [allMarkets, selectedFilters, marketSearch]);
-
-  const visibleMarkets = useMemo(() => {
-    return filteredMarkets.slice(0, 500);
-  }, [filteredMarkets]);
+    const timer = window.setTimeout(fetchMarkets, 250);
+    return () => window.clearTimeout(timer);
+  }, [selectedFilters, marketSearch]);
 
   const dropdownOptions = useMemo(() => {
     if (!openFilter) return [];
 
-    const q = dropdownSearch.trim().toLowerCase();
+    const search = dropdownSearch.trim().toLowerCase();
+    const options = filterCache[openFilter] ?? [];
 
-    const baseMarkets = allMarkets.filter((market) => {
-      return FILTERS.every((filter) => {
-        if (filter.id === openFilter) return true;
+    if (!search) return options;
 
-        const selectedValues = selectedFilters[filter.id];
-
-        if (selectedValues.length === 0) return true;
-
-        const marketValue = String(market[filter.id] ?? "");
-        return selectedValues.includes(marketValue);
-      });
-    });
-
-    const seen: Record<string, boolean> = {};
-    const options: string[] = [];
-
-    for (const market of baseMarkets) {
-      const value = String(market[openFilter] ?? "").trim();
-
-      if (!value) continue;
-      if (q && !value.toLowerCase().includes(q)) continue;
-
-      if (!seen[value]) {
-        seen[value] = true;
-        options.push(value);
-      }
-    }
-
-    return options.sort();
-  }, [allMarkets, openFilter, selectedFilters, dropdownSearch]);
+    return options.filter((option) =>
+      option.toLowerCase().includes(search)
+    );
+  }, [filterCache, openFilter, dropdownSearch]);
 
   const handleMarketSelect = (market: Market) => {
     setError(null);
@@ -232,36 +294,25 @@ export function MarketApp() {
 
   const clearAllFilters = () => {
     setSelectedFilters(EMPTY_FILTERS);
-    setMarketSearch("");
     setDropdownSearch("");
+    setMarketSearch("");
     setOpenFilter(null);
     setError(null);
   };
 
+  const refreshFilters = () => {
+    localStorage.removeItem(FILTER_CACHE_KEY);
+    window.location.reload();
+  };
+
   const activeFilterCount = Object.values(selectedFilters).reduce(
-    (count, values) => count + values.length,
+    (total, values) => total + values.length,
     0
   );
 
   const selectedCountForOpenFilter = openFilter
     ? selectedFilters[openFilter].length
     : 0;
-
-  if (loadingData) {
-    return (
-      <div className="min-h-screen bg-slate-50 flex items-center justify-center px-4">
-        <div className="text-center">
-          <Loader2 className="animate-spin mx-auto text-blue-700" size={34} />
-          <p className="text-slate-700 text-sm mt-3 font-medium">
-            Loading all market data...
-          </p>
-          <p className="text-slate-400 text-xs mt-1">
-            This may take a few seconds for 70,000 records.
-          </p>
-        </div>
-      </div>
-    );
-  }
 
   return (
     <div
@@ -275,14 +326,16 @@ export function MarketApp() {
             Field Tool
           </span>
         </div>
+
         <h1
           className="text-white mb-0"
           style={{ fontSize: "22px", fontWeight: 700, lineHeight: 1.2 }}
         >
           Market Locator
         </h1>
+
         <p className="text-blue-100 text-xs mt-1">
-          {allMarkets.length} records loaded
+          Fast mode • Showing first {RESULT_LIMIT} matching results
         </p>
       </div>
 
@@ -319,20 +372,33 @@ export function MarketApp() {
           </div>
         </div>
 
-        {activeFilterCount > 0 && (
-          <div className="px-3 pb-2 flex items-center justify-between">
-            <span className="text-xs text-slate-500">
-              {activeFilterCount} selected filter
-              {activeFilterCount !== 1 ? "s" : ""}
-            </span>
+        <div className="px-3 pb-2 flex items-center justify-between">
+          <span className="text-xs text-slate-500">
+            {loadingFilters
+              ? "Preparing filters..."
+              : activeFilterCount > 0
+              ? `${activeFilterCount} selected filter${
+                  activeFilterCount !== 1 ? "s" : ""
+                }`
+              : "Filters ready"}
+          </span>
+
+          {activeFilterCount > 0 ? (
             <button
               onClick={clearAllFilters}
               className="text-xs font-semibold text-blue-700"
             >
               Clear all
             </button>
-          </div>
-        )}
+          ) : (
+            <button
+              onClick={refreshFilters}
+              className="text-xs font-semibold text-blue-700"
+            >
+              Refresh filters
+            </button>
+          )}
+        </div>
       </div>
 
       <div className="px-4 pt-4 pb-10">
@@ -341,6 +407,7 @@ export function MarketApp() {
             size={18}
             className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400"
           />
+
           <input
             type="text"
             value={marketSearch}
@@ -352,6 +419,7 @@ export function MarketApp() {
             className="w-full bg-white border border-slate-300 rounded-xl pl-10 pr-10 py-3 text-slate-800 placeholder-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-transparent"
             style={{ fontSize: "16px" }}
           />
+
           {marketSearch && (
             <button
               onClick={() => setMarketSearch("")}
@@ -372,14 +440,22 @@ export function MarketApp() {
           </div>
         )}
 
-        {filteredMarkets.length === 0 ? (
+        {loadingData ? (
+          <div className="py-20 text-center">
+            <Loader2 className="animate-spin mx-auto text-blue-700" size={30} />
+            <p className="text-sm text-slate-500 mt-3">
+              Loading matching Market IDs...
+            </p>
+          </div>
+        ) : markets.length === 0 ? (
           <EmptyState label="No Market ID found" />
         ) : (
           <>
             <div className="space-y-2">
-              {visibleMarkets.map((market) => {
+              {markets.map((market) => {
                 const isLoading =
                   loadingMarketId === market.BASE_GOI_MARKET_ID;
+
                 const missingCoords =
                   market.LATITUDE === null || market.LONGITUDE === null;
 
@@ -413,9 +489,11 @@ export function MarketApp() {
                         <div className="font-semibold text-slate-800 text-sm">
                           {market.BASE_GOI_MARKET_ID}
                         </div>
+
                         <div className="text-slate-500 text-xs truncate">
                           {market.BASE_GOI_MARKET_NAME}
                         </div>
+
                         <div className="text-slate-400 text-xs truncate">
                           {market.SUB_DISTRICT}, {market.DISTRICT_NAME},{" "}
                           {market.STATE}
@@ -439,8 +517,8 @@ export function MarketApp() {
             </div>
 
             <p className="text-center text-slate-400 text-xs mt-5">
-              Showing {visibleMarkets.length} of {filteredMarkets.length} Market
-              ID result{filteredMarkets.length !== 1 ? "s" : ""}
+              Showing {markets.length} matching Market ID result
+              {markets.length !== 1 ? "s" : ""}
             </p>
           </>
         )}
@@ -454,6 +532,7 @@ export function MarketApp() {
                 <h2 className="font-semibold text-slate-900">
                   Select {FILTERS.find((f) => f.id === openFilter)?.label}
                 </h2>
+
                 <p className="text-xs text-slate-500 mt-0.5">
                   {selectedCountForOpenFilter} selected
                 </p>
@@ -476,6 +555,7 @@ export function MarketApp() {
                   size={18}
                   className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400"
                 />
+
                 <input
                   autoFocus
                   value={dropdownSearch}
@@ -493,6 +573,7 @@ export function MarketApp() {
                 >
                   Clear
                 </button>
+
                 <button
                   onClick={() => {
                     setOpenFilter(null);
@@ -506,7 +587,17 @@ export function MarketApp() {
             </div>
 
             <div className="overflow-y-auto max-h-[55vh] p-2">
-              {dropdownOptions.length === 0 ? (
+              {loadingFilters ? (
+                <div className="py-12 text-center">
+                  <Loader2
+                    className="animate-spin mx-auto text-blue-700"
+                    size={28}
+                  />
+                  <p className="text-sm text-slate-500 mt-2">
+                    Preparing filters...
+                  </p>
+                </div>
+              ) : dropdownOptions.length === 0 ? (
                 <div className="py-12 text-center text-slate-400 text-sm">
                   No option found
                 </div>
